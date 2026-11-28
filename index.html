@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Bild abpausen</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@500;700&display=swap" rel="stylesheet">
+<style>
+/* Layout: Bild füllt den ganzen Bildschirm, Bedienleiste schwebt unten darüber. Ein Thema, bewusst dunkel. */
+:root{
+  --graphite:#1b1c1f;
+  --graphite-2:#2a2c31;
+  --line:#3b3e45;
+  --paper:#f6f4ee;
+  --muted:#a9acb4;
+  --pencil:#f2c14e;
+  --font:"Figtree",system-ui,-apple-system,"Segoe UI",sans-serif;
+  color-scheme:dark;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--graphite);color:var(--paper);font-family:var(--font);font-weight:500;overflow:hidden;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+#stage{position:absolute;inset:0;overflow:hidden;touch-action:none;background:#fff}
+#stage[data-mode="cam"]{background:#000}
+#cam{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:none}
+#stage[data-mode="cam"] #cam{display:block}
+#layer{position:absolute;left:50%;top:50%;transform-origin:center;will-change:transform}
+#layer img,#layer canvas{display:block;width:100%;height:auto;pointer-events:none}
+#lines{display:none}
+#layer.lines #pic{display:none}
+#layer.lines #lines{display:block}
+
+#chip{position:absolute;top:12px;left:16px;padding:6px 12px;border-radius:999px;background:rgba(27,28,31,.82);font-size:13px;font-weight:700;letter-spacing:.02em;display:flex;align-items:center;gap:8px}
+#chip i{width:8px;height:8px;border-radius:50%;background:var(--pencil)}
+
+#panel{position:absolute;left:0;right:0;bottom:0;padding:14px 16px 18px;background:rgba(27,28,31,.94);border-top:1px solid var(--line);display:flex;flex-direction:column;gap:12px}
+#tip{margin:0;font-size:13px;line-height:1.35;color:var(--muted)}
+.row{display:flex;align-items:center;gap:12px}
+.row label{font-size:13px;color:var(--muted);min-width:92px}
+.row output{font-size:13px;font-variant-numeric:tabular-nums;min-width:40px;text-align:right}
+input[type=range]{flex:1;min-width:0;accent-color:var(--pencil);height:28px}
+.btns{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.btn{font:inherit;font-size:14px;font-weight:700;color:var(--paper);background:var(--graphite-2);border:1px solid var(--line);border-radius:10px;padding:12px 6px;text-align:center;cursor:pointer;min-width:0}
+.btn:focus-visible{outline:2px solid var(--pencil);outline-offset:2px}
+.btn[aria-pressed="true"]{border-color:var(--pencil);color:var(--pencil)}
+.btn.primary{background:var(--pencil);border-color:var(--pencil);color:#1b1c1f}
+#file{position:absolute;width:1px;height:1px;opacity:0}
+[hidden]{display:none!important}
+
+#lock{position:absolute;inset:0;display:none;touch-action:none}
+body.locked #lock{display:block}
+body.locked #panel,body.locked #chip{display:none}
+#unlock{position:absolute;top:12px;left:50%;transform:translateX(-50%);font:inherit;font-size:13px;font-weight:700;color:var(--paper);background:rgba(27,28,31,.82);border:1px solid var(--line);border-radius:999px;padding:9px 16px;overflow:hidden;white-space:nowrap}
+#unlock span{position:relative}
+#unlock::before{content:"";position:absolute;inset:0;background:var(--pencil);opacity:.45;transform:scaleX(0);transform-origin:left}
+#unlock.hold::before{transform:scaleX(1);transition:transform .8s linear}
+@media (prefers-reduced-motion:reduce){#unlock.hold::before{transition:none}}
+</style>
+</head>
+<body>
+<div id="stage" data-mode="light">
+  <video id="cam" playsinline muted autoplay></video>
+  <div id="layer">
+    <img id="pic" alt="Vorlage zum Abpausen">
+    <canvas id="lines"></canvas>
+  </div>
+</div>
+
+<div id="chip"><i></i><span id="chipText">Leuchttisch</span></div>
+
+<div id="panel">
+  <p id="tip"></p>
+  <div class="row">
+    <label for="op">Deckkraft</label>
+    <input id="op" type="range" min="10" max="100" value="100">
+    <output id="opOut" for="op">100 %</output>
+  </div>
+  <div class="btns">
+    <label class="btn primary" for="file" id="pickBtn" tabindex="0">Bild wählen</label>
+    <button class="btn" id="linesBtn" aria-pressed="false">Nur Konturen</button>
+    <button class="btn" id="flipBtn" aria-pressed="false">Spiegeln</button>
+    <button class="btn" id="fitBtn">Zentrieren</button>
+    <button class="btn" id="modeBtn" hidden>Leuchttisch</button>
+    <button class="btn" id="lockBtn">Sperren</button>
+  </div>
+  <input id="file" type="file" accept="image/*">
+</div>
+
+<div id="lock"><button id="unlock"><span>Zum Entsperren halten</span></button></div>
+
+<script>
+(function(){
+  var $=function(id){return document.getElementById(id)};
+  var stage=$('stage'),cam=$('cam'),layer=$('layer'),pic=$('pic'),cv=$('lines'),panel=$('panel');
+  var st={x:0,y:0,s:1,r:0,flip:1,op:1,mode:'light',lines:false,linesReady:false};
+  var stream=null;
+
+  var EXAMPLE='data:image/svg+xml;utf8,'+encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="600" viewBox="0 0 600 600">'+
+    '<rect width="600" height="600" fill="#fff"/>'+
+    '<g fill="none" stroke="#222" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">'+
+    '<path d="M300 90 L300 420"/>'+
+    '<path d="M315 110 C420 190 450 300 455 400 L315 400 Z"/>'+
+    '<path d="M285 150 C220 230 190 320 180 400 L285 400 Z"/>'+
+    '<path d="M120 430 L480 430 C460 490 410 515 350 515 L230 515 C180 515 140 480 120 430 Z"/>'+
+    '<path d="M60 545 C100 525 140 565 180 545 S260 525 300 545 380 565 420 545 500 525 540 545"/>'+
+    '<circle cx="490" cy="130" r="42"/>'+
+    '</g></svg>');
+
+  function clamp(v,a,b){return Math.max(a,Math.min(b,v))}
+
+  function apply(){
+    layer.style.transform='translate(-50%,-50%) translate('+st.x+'px,'+st.y+'px) rotate('+st.r+'rad) scale('+(st.s*st.flip)+','+st.s+')';
+    layer.style.opacity=st.op;
+  }
+
+  function fit(){
+    var W=stage.clientWidth,H=stage.clientHeight,ph=panel.offsetHeight||0;
+    var a=(pic.naturalWidth||1)/(pic.naturalHeight||1);
+    var w=Math.min(W*0.86,(H-ph)*0.8*a);
+    layer.style.width=Math.max(60,w)+'px';
+    st.x=0;st.y=-ph/2;st.s=1;st.r=0;
+    apply();
+  }
+
+  function setOpacity(pct){
+    st.op=pct/100;$('op').value=pct;$('opOut').textContent=pct+' %';apply();
+  }
+
+  function setMode(m){
+    st.mode=m;stage.dataset.mode=m;
+    $('chipText').textContent=m==='cam'?'Kamera':'Leuchttisch';
+    $('modeBtn').textContent=m==='cam'?'Leuchttisch':'Kamera';
+    $('tip').textContent=m==='cam'
+      ?'Handy über das Blatt legen, zum Beispiel auf ein Glas. Durchs Display aufs Papier schauen und die Linien nachfahren.'
+      :'Papier aufs Display legen, Helligkeit ganz hoch, dann sperren und durchpausen. Mit einem Finger schieben, mit zwei Fingern zoomen und drehen.';
+    setOpacity(m==='cam'?50:100);
+  }
+
+  function startCam(){
+    if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){return Promise.reject()}
+    return navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}},audio:false}).then(function(s){
+      stream=s;cam.srcObject=s;
+      var p=cam.play();if(p&&p.catch)p.catch(function(){});
+      $('modeBtn').hidden=false;
+      setMode('cam');
+    });
+  }
+
+  function makeLines(){
+    try{
+      var nw=pic.naturalWidth,nh=pic.naturalHeight;if(!nw||!nh)return false;
+      var sc=Math.min(1,900/Math.max(nw,nh)),w=Math.round(nw*sc),h=Math.round(nh*sc);
+      cv.width=w;cv.height=h;
+      var ctx=cv.getContext('2d',{willReadFrequently:true});
+      ctx.fillStyle='#fff';ctx.fillRect(0,0,w,h);ctx.drawImage(pic,0,0,w,h);
+      var d=ctx.getImageData(0,0,w,h).data,n=w*h,g=new Float32Array(n),i,x,y;
+      for(i=0;i<n;i++){g[i]=0.299*d[i*4]+0.587*d[i*4+1]+0.114*d[i*4+2]}
+      var b=g.slice();
+      for(y=1;y<h-1;y++){for(x=1;x<w-1;x++){i=y*w+x;
+        b[i]=(g[i-w-1]+g[i-w]+g[i-w+1]+g[i-1]+g[i]+g[i+1]+g[i+w-1]+g[i+w]+g[i+w+1])/9}}
+      var out=ctx.createImageData(w,h),o=out.data;
+      for(y=1;y<h-1;y++){for(x=1;x<w-1;x++){i=y*w+x;
+        var gx=-b[i-w-1]-2*b[i-1]-b[i+w-1]+b[i-w+1]+2*b[i+1]+b[i+w+1];
+        var gy=-b[i-w-1]-2*b[i-w]-b[i-w+1]+b[i+w-1]+2*b[i+w]+b[i+w+1];
+        var m=Math.sqrt(gx*gx+gy*gy),j=i*4;
+        o[j]=20;o[j+1]=20;o[j+2]=20;o[j+3]=clamp((m-18)*4,0,255)}}
+      ctx.clearRect(0,0,w,h);ctx.putImageData(out,0,0);
+      return true;
+    }catch(e){return false}
+  }
+
+  function setLines(on){
+    if(on&&!st.linesReady){st.linesReady=makeLines()}
+    if(on&&!st.linesReady){
+      $('tip').textContent='Konturen lassen sich aus diesem Bild nicht berechnen. Bitte ein anderes Bild wählen.';
+      on=false;
+    }
+    st.lines=on;layer.classList.toggle('lines',on);
+    $('linesBtn').setAttribute('aria-pressed',on?'true':'false');
+  }
+
+  pic.addEventListener('load',function(){
+    st.linesReady=false;fit();
+    if(st.lines)setLines(true);
+  });
+
+  $('file').addEventListener('change',function(e){
+    var f=e.target.files&&e.target.files[0];if(!f)return;
+    pic.src=URL.createObjectURL(f);
+  });
+  $('pickBtn').addEventListener('keydown',function(e){
+    if(e.key==='Enter'||e.key===' '){e.preventDefault();$('file').click()}
+  });
+  $('op').addEventListener('input',function(e){setOpacity(+e.target.value)});
+  $('linesBtn').addEventListener('click',function(){setLines(!st.lines)});
+  $('flipBtn').addEventListener('click',function(){
+    st.flip*=-1;this.setAttribute('aria-pressed',st.flip<0?'true':'false');apply();
+  });
+  $('fitBtn').addEventListener('click',fit);
+  $('modeBtn').addEventListener('click',function(){
+    if(st.mode==='cam'){setMode('light')}
+    else if(stream){setMode('cam')}
+  });
+
+  /* Sperren: Berührungen ignorieren, damit Hand und Stift nichts verschieben */
+  var wake=null,holdT=null,unlock=$('unlock');
+  $('lockBtn').addEventListener('click',function(){
+    document.body.classList.add('locked');
+    try{if(navigator.wakeLock){navigator.wakeLock.request('screen').then(function(w){wake=w}).catch(function(){})}}catch(e){}
+  });
+  function endHold(){clearTimeout(holdT);holdT=null;unlock.classList.remove('hold')}
+  unlock.addEventListener('pointerdown',function(e){
+    e.preventDefault();unlock.classList.add('hold');
+    holdT=setTimeout(function(){
+      endHold();document.body.classList.remove('locked');
+      try{if(wake){wake.release();wake=null}}catch(e){}
+    },800);
+  });
+  ['pointerup','pointercancel','pointerleave'].forEach(function(n){unlock.addEventListener(n,endHold)});
+  unlock.addEventListener('keydown',function(e){
+    if(e.key==='Enter'||e.key===' '){document.body.classList.remove('locked')}
+  });
+  $('lock').addEventListener('contextmenu',function(e){e.preventDefault()});
+
+  /* Gesten: 1 Finger schieben, 2 Finger zoomen und drehen */
+  var pts=new Map();
+  stage.addEventListener('pointerdown',function(e){
+    try{stage.setPointerCapture(e.pointerId)}catch(_){}
+    pts.set(e.pointerId,{x:e.clientX,y:e.clientY});
+  });
+  stage.addEventListener('pointermove',function(e){
+    var p=pts.get(e.pointerId);if(!p)return;
+    var nx=e.clientX,ny=e.clientY;
+    if(pts.size===1){st.x+=nx-p.x;st.y+=ny-p.y}
+    else if(pts.size===2){
+      var o=null;pts.forEach(function(q,id){if(id!==e.pointerId)o=q});
+      var rc=stage.getBoundingClientRect(),cx=rc.left+rc.width/2,cy=rc.top+rc.height/2;
+      var m0x=(p.x+o.x)/2-cx,m0y=(p.y+o.y)/2-cy,m1x=(nx+o.x)/2-cx,m1y=(ny+o.y)/2-cy;
+      var d0=Math.hypot(p.x-o.x,p.y-o.y)||1,d1=Math.hypot(nx-o.x,ny-o.y)||1;
+      var ns=clamp(st.s*d1/d0,0.1,12),k=ns/st.s;
+      var da=Math.atan2(ny-o.y,nx-o.x)-Math.atan2(p.y-o.y,p.x-o.x);
+      var vx=st.x-m0x,vy=st.y-m0y,c=Math.cos(da),s=Math.sin(da);
+      st.x=m1x+(vx*c-vy*s)*k;st.y=m1y+(vx*s+vy*c)*k;st.s=ns;st.r+=da;
+    }
+    p.x=nx;p.y=ny;apply();
+  });
+  function drop(e){pts.delete(e.pointerId)}
+  stage.addEventListener('pointerup',drop);
+  stage.addEventListener('pointercancel',drop);
+  stage.addEventListener('wheel',function(e){
+    e.preventDefault();st.s=clamp(st.s*(e.deltaY<0?1.06:0.94),0.1,12);apply();
+  },{passive:false});
+  document.addEventListener('gesturestart',function(e){e.preventDefault()});
+
+  setMode('light');
+  pic.src=EXAMPLE;
+  /* Kamera versuchen. Wo sie gesperrt ist, bleibt es beim Leuchttisch. */
+  startCam().catch(function(){$('modeBtn').hidden=true});
+})();
+</script>
+</body>
+</html>
